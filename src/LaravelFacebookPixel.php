@@ -114,7 +114,12 @@ class LaravelFacebookPixel
             foreach ($facebookPixelSession as $facebookPixel) {
                 $safeName = json_encode((string) ($facebookPixel['name'] ?? ''), $jsonFlags) ?: '""';
                 $safeParams = json_encode($facebookPixel['parameters'] ?? [], $jsonFlags) ?: '{}';
-                $pixelCode .= "fbq('track', {$safeName}, {$safeParams});";
+                if (!empty($facebookPixel['event_id'])) {
+                    $safeOpts = json_encode(['eventID' => (string) $facebookPixel['event_id']], $jsonFlags) ?: '{}';
+                    $pixelCode .= "fbq('track', {$safeName}, {$safeParams}, {$safeOpts});";
+                } else {
+                    $pixelCode .= "fbq('track', {$safeName}, {$safeParams});";
+                }
             }
             session()->forget('facebookPixelSession');
             if ($this->cspNonceCallback) {
@@ -144,8 +149,34 @@ class LaravelFacebookPixel
     }
 
     /**
-     * Sends a server-side Meta Conversions API (CAPI) event with automatic SHA-256 PII hashing
-     * and KVKK/GDPR consent enforcement.
+     * Generates a cryptographically random event_id for Browser Pixel + Server CAPI deduplication.
+     */
+    public static function generateEventId(string $prefix = 'ev'): string
+    {
+        return sprintf('%s_%s', preg_replace('/[^a-zA-Z0-9_-]/', '', $prefix) ?: 'ev', bin2hex(random_bytes(12)));
+    }
+
+    /**
+     * Queues a browser Pixel event with an explicit eventID and returns that eventID
+     * so the caller can pass the exact same ID to sendCapiEvent() for 100% deduplication.
+     */
+    public function createDeduplicatedEvent(string $eventName, array $parameters = [], ?string $eventId = null): string
+    {
+        $id = ($eventId !== null && $eventId !== '') ? $eventId : self::generateEventId('px');
+        $facebookPixelSession = session('facebookPixelSession');
+        $facebookPixelSession = !$facebookPixelSession ? [] : $facebookPixelSession;
+        $facebookPixelSession[] = [
+            'name' => $eventName,
+            'parameters' => $parameters,
+            'event_id' => $id,
+        ];
+        session(['facebookPixelSession' => $facebookPixelSession]);
+        return $id;
+    }
+
+    /**
+     * Sends a server-side Meta Conversions API (CAPI) event with automatic SHA-256 PII hashing,
+     * transient 5xx retry, and KVKK/GDPR consent enforcement.
      */
     public function sendCapiEvent(
         string $eventName,
@@ -154,7 +185,8 @@ class LaravelFacebookPixel
         ?string $accessToken = null,
         ?string $eventId = null,
         bool $consentGranted = true,
-        string $apiVersion = 'v21.0'
+        string $apiVersion = 'v21.0',
+        int $maxRetries = 1
     ): array {
         if (!$this->enabled || !$consentGranted || empty($this->id)) {
             return ['sent' => false, 'reason' => 'disabled_or_no_consent'];
@@ -184,25 +216,35 @@ class LaravelFacebookPixel
             rawurlencode($token)
         );
 
-        $ch = curl_init($url);
-        if ($ch === false) {
-            return ['sent' => false, 'reason' => 'curl_init_failed'];
+        $attempts = max(1, min(3, $maxRetries + 1));
+        $status = 0;
+        $body = false;
+        for ($i = 0; $i < $attempts; $i++) {
+            $ch = curl_init($url);
+            if ($ch === false) {
+                return ['sent' => false, 'reason' => 'curl_init_failed'];
+            }
+            curl_setopt_array($ch, [
+                CURLOPT_POST => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_TIMEOUT => 5,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+                CURLOPT_POSTFIELDS => json_encode(['data' => [$event]]),
+            ]);
+            $body = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            unset($ch);
+
+            if ($status >= 200 && $status < 500) {
+                break;
+            }
         }
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT => 3,
-            CURLOPT_TIMEOUT => 5,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS => json_encode(['data' => [$event]]),
-        ]);
-        $body = curl_exec($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
 
         return [
             'sent' => $status >= 200 && $status < 300,
             'status' => $status,
+            'event_id' => $eventId,
             'response' => is_string($body) ? json_decode($body, true) : null,
         ];
     }
