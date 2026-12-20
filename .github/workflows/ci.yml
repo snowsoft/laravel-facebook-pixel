@@ -1,0 +1,22 @@
+name: CI & Security Lint
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: PHP 8.5 Syntax Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+      - name: Lint PHP files
+        run: find src -name "*.php" -print0 | xargs -0 -n1 php -l

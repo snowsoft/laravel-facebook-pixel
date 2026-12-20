@@ -16,6 +16,12 @@ class LaravelFacebookPixel
      * @var string
      */
     protected $id;
+
+    /**
+     * @var bool
+     */
+    protected bool $enabled = true;
+
     /**
      * @var string
      */
@@ -104,12 +110,16 @@ class LaravelFacebookPixel
         $facebookPixelSession = session()->pull('facebookPixelSession', []);
         $pixelCode = "";
         if (count($facebookPixelSession) > 0) {
-            foreach ($facebookPixelSession as $key => $facebookPixel) {
-                $pixelCode .= "fbq('track', '" . $facebookPixel["name"] . "', " . json_encode($facebookPixel["parameters"]) . ");";
-            };
+            $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE;
+            foreach ($facebookPixelSession as $facebookPixel) {
+                $safeName = json_encode((string) ($facebookPixel['name'] ?? ''), $jsonFlags) ?: '""';
+                $safeParams = json_encode($facebookPixel['parameters'] ?? [], $jsonFlags) ?: '{}';
+                $pixelCode .= "fbq('track', {$safeName}, {$safeParams});";
+            }
             session()->forget('facebookPixelSession');
-            if($this->cspNonceCallback) {
-                return "<script nonce='" . call_user_func($this->cspNonceCallback) . "'>" . $pixelCode . "</script>";
+            if ($this->cspNonceCallback) {
+                $nonce = htmlspecialchars((string) call_user_func($this->cspNonceCallback), ENT_QUOTES, 'UTF-8');
+                return "<script nonce=\"{$nonce}\">" . $pixelCode . "</script>";
             }
             return "<script>" . $pixelCode . "</script>";
         }
