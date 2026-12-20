@@ -142,4 +142,93 @@ class LaravelFacebookPixel
         array_push($facebookPixelSession, $facebookPixel);
         session(['facebookPixelSession' => $facebookPixelSession]);
     }
+
+    /**
+     * Sends a server-side Meta Conversions API (CAPI) event with automatic SHA-256 PII hashing
+     * and KVKK/GDPR consent enforcement.
+     */
+    public function sendCapiEvent(
+        string $eventName,
+        array $userData = [],
+        array $customData = [],
+        ?string $accessToken = null,
+        ?string $eventId = null,
+        bool $consentGranted = true,
+        string $apiVersion = 'v21.0'
+    ): array {
+        if (!$this->enabled || !$consentGranted || empty($this->id)) {
+            return ['sent' => false, 'reason' => 'disabled_or_no_consent'];
+        }
+
+        $token = $accessToken ?: (function_exists('config') ? (string) config('facebook-pixel.capi_access_token', '') : '');
+        if ($token === '') {
+            return ['sent' => false, 'reason' => 'missing_access_token'];
+        }
+
+        $hashedUser = self::hashCapiUserData($userData);
+        $event = [
+            'event_name' => $eventName,
+            'event_time' => time(),
+            'action_source' => 'website',
+            'user_data' => $hashedUser,
+            'custom_data' => $customData,
+        ];
+        if ($eventId !== null && $eventId !== '') {
+            $event['event_id'] = $eventId;
+        }
+
+        $url = sprintf(
+            'https://graph.facebook.com/%s/%s/events?access_token=%s',
+            rawurlencode($apiVersion),
+            rawurlencode((string) $this->id),
+            rawurlencode($token)
+        );
+
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return ['sent' => false, 'reason' => 'curl_init_failed'];
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT => 5,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS => json_encode(['data' => [$event]]),
+        ]);
+        $body = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        return [
+            'sent' => $status >= 200 && $status < 300,
+            'status' => $status,
+            'response' => is_string($body) ? json_decode($body, true) : null,
+        ];
+    }
+
+    /**
+     * Normalizes and SHA-256 hashes Meta CAPI PII fields (em, ph, fn, ln, ct, st, zp, country).
+     */
+    public static function hashCapiUserData(array $userData): array
+    {
+        $hashable = ['em', 'ph', 'fn', 'ln', 'ct', 'st', 'zp', 'country'];
+        $out = [];
+        foreach ($userData as $k => $v) {
+            if ($v === null || $v === '') {
+                continue;
+            }
+            if (in_array($k, $hashable, true) && is_string($v)) {
+                $norm = strtolower(trim($v));
+                if ($k === 'ph') {
+                    $norm = preg_replace('/[^0-9]/', '', $norm) ?? '';
+                }
+                // Avoid double-hashing already 64-hex SHA-256 strings
+                $out[$k] = preg_match('/^[a-f0-9]{64}$/', $norm) ? $norm : hash('sha256', $norm);
+            } else {
+                $out[$k] = $v;
+            }
+        }
+        return $out;
+    }
 }
